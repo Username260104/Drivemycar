@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>Hand Tracking Driving Sim</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+        
+        /* 상단 3D 뷰 (33vh) */
+        #container-3d {
+            width: 100%;
+            height: 33vh;
+            position: relative;
+            border-bottom: 2px solid #444;
+        }
+
+        /* 하단 웹캠 뷰 (67vh) */
+        #container-cam {
+            width: 100%;
+            height: 67vh;
+            position: relative;
+            background: #222;
+        }
+
+        /* 웹캠 및 캔버스 (좌우 반전 Mirror Mode) */
+        #webcam, #output_canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1); /* 미러 모드 */
+        }
+
+        /* 핸들 오버레이 */
+        #steering-wheel {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 300px;
+            height: 300px;
+            /* transform은 JS에서 제어: translate(-50%, -50%) rotate(...) */
+            transform: translate(-50%, -50%) rotate(0deg); 
+            border: 10px solid rgba(255, 50, 50, 0.8);
+            border-radius: 50%;
+            box-shadow: 0 0 20px rgba(255, 0, 0, 0.5);
+            pointer-events: none;
+            z-index: 10;
+        }
+        /* 핸들 내부 장식 (Spokes) */
+        #steering-wheel::before {
+            content: '';
+            position: absolute;
+            top: 50%;
+            left: 0;
+            width: 100%;
+            height: 10px;
+            background: rgba(255, 50, 50, 0.8);
+            transform: translateY(-50%);
+        }
+        #steering-wheel::after {
+            content: '';
+            position: absolute;
+            left: 50%;
+            top: 50%;
+            width: 10px;
+            height: 50%;
+            background: rgba(255, 50, 50, 0.8);
+            transform: translateX(-50%);
+        }
+
+        /* 상태 표시 UI */
+        #status-ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: lime;
+            font-size: 20px;
+            z-index: 20;
+            text-shadow: 1px 1px 2px black;
+        }
+        
+        /* 로딩 메시지 */
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 24px;
+            z-index: 100;
+        }
+    </style>
+</head>
+<body>
+
+    <!-- 3D 뷰 영역 -->
+    <div id="container-3d"></div>
+
+    <!-- 웹캠 및 컨트롤 영역 -->
+    <div id="container-cam">
+        <div id="loading">System Initializing... Allow Camera!</div>
+        <video id="webcam" playsinline></video>
+        <canvas id="output_canvas"></canvas>
+        
+        <!-- 핸들 오버레이 (붉은 원형) -->
+        <div id="steering-wheel"></div>
+        
+        <!-- 상태 텍스트 -->
+        <div id="status-ui">
+            Speed: <span id="speed-val">0</span><br>
+            Steer: <span id="steer-val">0</span>
+        </div>
+    </div>
+
+    <!-- 라이브러리 로드 -->
+    <!-- Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- MediaPipe Hands -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script>
+        /**
+         * 전역 변수 및 설정
+         */
+        const config = {
+            maxSpeed: 1.5,       // 최대 속도
+            accelRate: 0.05,     // 가속시 증가율
+            decelRate: 0.1,      // 감속시 감소율
+            steerSens: 2.0       // 핸들 조향 감도
+        };
+
+        const state = {
+            speed: 0,            // 현재 속도 (0 ~ maxSpeed)
+            steeringAngle: 0,    // 핸들 각도 (Radian)
+            camX: 0              // 3D 카메라 X 위치
+        };
+
+        // DOM 요소
+        const videoElement = document.getElementById('webcam');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const steeringWheel = document.getElementById('steering-wheel');
+        const speedValEl = document.getElementById('speed-val');
+        const steerValEl = document.getElementById('steer-val');
+        const loadingEl = document.getElementById('loading');
+
+        /**
+         * 1. Three.js 설정 (3D View)
+         */
+        let scene, camera, renderer, gridHelper;
+
+        function initThree() {
+            const container = document.getElementById('container-3d');
+            const width = container.clientWidth;
+            const height = container.clientHeight;
+
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x111111);
+            scene.fog = new THREE.Fog(0x111111, 10, 50);
+
+            // 카메라 설정 (1인칭 시점)
+            camera = new THREE.PerspectiveCamera(75, width / height, 0.1, 1000);
+            camera.position.set(0, 1.5, 5); // 약간 위에서 앞을 보는 시점
+            camera.lookAt(0, 0, 0);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(width, height);
+            container.appendChild(renderer.domElement);
+
+            // 바닥 그리드 (Infinite Road 느낌)
+            gridHelper = new THREE.GridHelper(200, 200, 0x00ffff, 0x333333);
+            scene.add(gridHelper);
+
+            // 빛 (장식)
+            const light = new THREE.DirectionalLight(0xffffff, 1);
+            light.position.set(0, 10, 0);
+            scene.add(light);
+
+            // 리사이즈 이벤트
+            window.addEventListener('resize', () => {
+                const newW = container.clientWidth;
+                const newH = container.clientHeight;
+                camera.aspect = newW / newH;
+                camera.updateProjectionMatrix();
+                renderer.setSize(newW, newH);
+            });
+        }
+
+        /**
+         * Three.js 애니메이션 루프
+         * - 속도에 따라 그리드 이동 (전진 효과)
+         * - 핸들링에 따라 카메라 X 이동
+         */
+        function animateThree() {
+            requestAnimationFrame(animateThree);
+
+            // 1. 전진 효과 (그리드를 뒤로 이동시키고, 일정 거리가 되면 리셋)
+            // 실제로는 카메라가 앞으로 가는 것이지만, 무한 로드를 위해 그리드를 움직임
+            if (state.speed > 0) {
+                gridHelper.position.z += state.speed;
+                if (gridHelper.position.z > 10) { 
+                    gridHelper.position.z = 0; // 루프
+                }
+            }
+
+            // 2. 조향 (Steering) - 카메라 좌우 이동
+            // state.steeringAngle이 양수면 오른쪽, 음수면 왼쪽
+            const targetX = state.steeringAngle * 5; // 최대 이동 범위
+            // 부드러운 이동 (Lerp)
+            state.camX += (targetX - state.camX) * 0.1;
+            camera.position.x = state.camX;
+
+            // 카메라가 항상 정면 소실점을 바라보도록 처리하면 더 리얼함 (하지만 여기선 단순 이동)
+            camera.position.x = state.camX;
+            
+            // 약간의 뱅킹(기울기) 효과 추가
+            camera.rotation.z = -state.camX * 0.05;
+
+            renderer.render(scene, camera);
+        }
+
+        /**
+         * 2. MediaPipe Hands 설정
+         */
+        function onResults(results) {
+            loadingEl.style.display = 'none';
+
+            // 캔버스 사이즈 맞춤
+            canvasElement.width = videoElement.videoWidth;
+            canvasElement.height = videoElement.videoHeight;
+
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            let isRightHandFound = false;
+            let isLeftHandFound = false;
+
+            if (results.multiHandLandmarks && results.multiHandedness) {
+                for (let index = 0; index < results.multiHandLandmarks.length; index++) {
+                    const classification = results.multiHandedness[index];
+                    const isRightHand = classification.label === 'Right'; // 미러 모드에서는 반대일 수 있음
+                    // MediaPipe selfieMode: true 일 때
+                    // 화면에 보이는 내 '오른손'은 데이터상 'Left'로 인식될 수 있음 (거울).
+                    // 하지만 classification.label은 기본적으로 'Right'가 내 오른손을 의미하도록 설계됨.
+                    // 단, 헷갈리므로 위치로 판별할 수도 있음 (화면 오른쪽 영역 vs 왼쪽 영역).
+                    // 여기서는 label을 신뢰하되, 동작 테스트 필요.
+
+                    const landmarks = results.multiHandLandmarks[index];
+                    
+                    // 디버그 드로잉
+                    drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 5});
+                    drawLandmarks(canvasCtx, landmarks, {color: '#FF0000', lineWidth: 2});
+
+                    /**
+                     * Interaction Logic
+                     */
+                    
+                    // 오른손 (운전대 - Steering)
+                    if (classification.label === 'Right') { // 또는 화면 오른쪽
+                        isRightHandFound = true;
+                        
+                        // 손목(0) 과 중지 끝(12) 좌표
+                        const wrist = landmarks[0];
+                        const middleTip = landmarks[12];
+
+                        // 각도 계산 (Y축이 아래로 증가하므로 주의)
+                        // 화면 좌표계: X(0~1), Y(0~1)
+                        const dx = middleTip.x - wrist.x;
+                        const dy = middleTip.y - wrist.y;
+
+                        // 기준: 수직상태 (-PI/2). 
+                        // atan2(dy, dx) -> 수직일 때 -1.57 (약 -90도)
+                        const angle = Math.atan2(dy, dx); 
+                        
+                        // -90도를 0도로 기준 잡기
+                        let steeringInput = angle + (Math.PI / 2); // 0이 수직
+
+                        // 값 제한 (-1 ~ 1 사이로 노멀라이즈 시도)
+                        // 대략 -45도 ~ +45도 범위 내에서 조향한다고 가정 (+-0.78 rad)
+                        if (steeringInput > 1) steeringInput = 1;
+                        if (steeringInput < -1) steeringInput = -1;
+
+                        state.steeringAngle = steeringInput * config.steerSens;
+
+                        // UI 업데이트 (핸들 회전)
+                        // 미러링된 화면이므로 핸들 회전 방향도 고려 (Right Turn -> Clockwise)
+                        // atan2 결과: 오른쪽 기울임(시계) -> 양수 증가? 
+                        // 좌표계: Y가 아래. 오른쪽(X+) 아래(Y+). 
+                        // 수직(X0, Y-). 오른쪽(X+, Y-) => 각도가 -90에서 0으로 감. (증가)
+                        // 즉 오른쪽 기울이면 steeringInput > 0.
+                        const deg = state.steeringAngle * (180 / Math.PI) * 20; // 시각적 증폭
+                        steeringWheel.style.transform = `translate(-50%, -50%) rotate(${deg}deg)`;
+                    }
+
+                    // 왼손 (가속페달 - Accelerator)
+                    if (classification.label === 'Left') {
+                        isLeftHandFound = true;
+
+                        // 주먹 감지 알고리즘
+                        // 손목(0)과 중지 끝(12) 사이의 거리 측정
+                        // 손을 펴면 거리가 멀고, 주먹 쥐면 거리가 가까움
+                        
+                        // 3D 거리 공식이 정확하지만, 2D 투영 거리로 약식 계산
+                        const d = Math.sqrt(
+                            Math.pow(landmarks[12].x - landmarks[0].x, 2) + 
+                            Math.pow(landmarks[12].y - landmarks[0].y, 2)
+                        );
+
+                        // 임계값 (Threshold) - 사용자 손 크기/카메라 거리에 따라 다를 수 있음
+                        // 대략 0.2 이상이면 펴짐, 0.15 이하면 주먹
+                        const FIST_THRESHOLD = 0.15; 
+                        
+                        // User Request: 주먹 = 가속(Accel), 펴짐 = 정지(Brake)
+                        if (d < FIST_THRESHOLD) {
+                            // 가속
+                            state.speed += config.accelRate;
+                            if (state.speed > config.maxSpeed) state.speed = config.maxSpeed;
+                        } else {
+                            // 감속
+                            state.speed -= config.decelRate;
+                            if (state.speed < 0) state.speed = 0;
+                        }
+                    }
+                }
+            }
+
+            // 손이 감지되지 않았을 때의 안전 장치 (자동 감속)
+            if (!isLeftHandFound) {
+                state.speed -= config.decelRate * 0.5;
+                if (state.speed < 0) state.speed = 0;
+            }
+            if (!isRightHandFound) {
+                // 핸들 서서히 복귀 (Optional)
+                state.steeringAngle *= 0.9;
+                steeringWheel.style.transform = `translate(-50%, -50%) rotate(${state.steeringAngle * 1000}deg)`;
+            }
+
+            // UI 텍스트 갱신
+            speedValEl.innerText = Math.floor(state.speed * 100);
+            steerValEl.innerText = state.steeringAngle.toFixed(2);
+            
+            canvasCtx.restore();
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 1280,
+            height: 720
+        });
+
+        /**
+         * 초기화 및 실행
+         */
+        initThree();
+        animateThree();
+        cameraUtils.start().catch(err => {
+            console.error(err);
+            loadingEl.innerText = "Camera Error: " + err.message;
+        });
+
+    </script>
+</body>
+</html>
